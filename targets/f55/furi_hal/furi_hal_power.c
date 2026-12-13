@@ -69,24 +69,24 @@ void furi_hal_power_init(void) {
     LL_RCC_HSI_EnableInStopMode(); // Ensure that MR is capable of work in STOP0
 #endif
 
-    furi_hal_i2c_acquire(&furi_hal_i2c_handle_power);
-    // NOX (WeAct WB55CGU6): board has no BQ27220 gauge / BQ25896 charger.
-    // Stock code retried with multi-second furi_delay_us() on I2C failure, which froze
-    // boot for ~12s when the chips are absent. Single non-blocking probe instead: if a
-    // gauge/charger IS wired it still inits on the first try; if absent, I2C tx returns
-    // false immediately (no assert - furi_hal_i2c_tx returns bool on NACK) and boot
-    // continues with gauge_ok/charger_ok = false.
-    // ponytail: if you add a real BQ27220, restore the ~4s post-fail delay - the gauge
-    // needs settle time before a second init attempt succeeds at the unseal stage.
-    furi_hal_power.gauge_ok =
-        bq27220_init(&furi_hal_i2c_handle_power, furi_hal_power_gauge_data_memory);
-    furi_hal_power.charger_ok = bq25896_init(&furi_hal_i2c_handle_power);
-    furi_hal_i2c_release(&furi_hal_i2c_handle_power);
+    // NOX (WeAct WB55CGU6): board has no BQ27220 gauge / BQ25896 charger, and must never
+    // touch the power I2C bus. Its pins are PA9 = nRF24 CSN and PA10 = iButton. Every
+    // transaction switches PA9 to open-drain I2C SCL with no pull-up, and nothing drives it
+    // high again afterwards, so the nRF24 is left selected and drives MISO on the shared
+    // SPI1 bus. That corrupts SD reads (each failure costs a 1 s timeout plus a re-init),
+    // which turned a card mount into a ~1 minute boot stall.
+    //
+    // So no probe: both chips are absent by definition, and every function below that
+    // would open furi_hal_i2c_handle_power returns early. A real gauge or charger would
+    // need its own I2C pins on this board before any of this could be re-enabled.
+    furi_hal_power.gauge_ok = false;
+    furi_hal_power.charger_ok = false;
 
-    FURI_LOG_I(TAG, "Init OK");
+    FURI_LOG_I(TAG, "Init OK (no gauge/charger, power I2C unused)");
 }
 
 bool furi_hal_power_gauge_is_ok(void) {
+    if(!furi_hal_power.gauge_ok) return false; // NOX: no gauge, keep PA9/PA10 off I2C
     bool ret = true;
 
     Bq27220BatteryStatus battery_status;
@@ -109,6 +109,7 @@ bool furi_hal_power_gauge_is_ok(void) {
 }
 
 bool furi_hal_power_is_shutdown_requested(void) {
+    if(!furi_hal_power.gauge_ok) return false;
     bool ret = false;
 
     Bq27220BatteryStatus battery_status;
@@ -318,6 +319,7 @@ uint8_t furi_hal_power_get_pct(void) {
 }
 
 uint8_t furi_hal_power_get_bat_health_pct(void) {
+    if(!furi_hal_power.gauge_ok) return 0;
     furi_hal_i2c_acquire(&furi_hal_i2c_handle_power);
     uint8_t ret = bq27220_get_state_of_health(&furi_hal_i2c_handle_power);
     furi_hal_i2c_release(&furi_hal_i2c_handle_power);
@@ -438,6 +440,7 @@ float furi_hal_power_get_battery_charge_voltage_limit(void) {
 }
 
 void furi_hal_power_set_battery_charge_voltage_limit(float voltage) {
+    if(!furi_hal_power.charger_ok) return;
     furi_hal_i2c_acquire(&furi_hal_i2c_handle_power);
     // Adding 0.0005 is necessary because 4.016f is 4.015999794000, which gets truncated
     bq25896_set_vreg_voltage(&furi_hal_i2c_handle_power, (uint16_t)(voltage * 1000.0f + 0.0005f));
@@ -461,6 +464,7 @@ void furi_hal_power_check_otg_status(void) {
 }
 
 uint32_t furi_hal_power_get_battery_remaining_capacity(void) {
+    if(!furi_hal_power.gauge_ok) return 0;
     furi_hal_i2c_acquire(&furi_hal_i2c_handle_power);
     uint32_t ret = bq27220_get_remaining_capacity(&furi_hal_i2c_handle_power);
     furi_hal_i2c_release(&furi_hal_i2c_handle_power);
@@ -468,6 +472,7 @@ uint32_t furi_hal_power_get_battery_remaining_capacity(void) {
 }
 
 uint32_t furi_hal_power_get_battery_full_capacity(void) {
+    if(!furi_hal_power.gauge_ok) return 0;
     furi_hal_i2c_acquire(&furi_hal_i2c_handle_power);
     uint32_t ret = bq27220_get_full_charge_capacity(&furi_hal_i2c_handle_power);
     furi_hal_i2c_release(&furi_hal_i2c_handle_power);
@@ -475,27 +480,34 @@ uint32_t furi_hal_power_get_battery_full_capacity(void) {
 }
 
 uint32_t furi_hal_power_get_battery_design_capacity(void) {
+    if(!furi_hal_power.gauge_ok) return 0;
     furi_hal_i2c_acquire(&furi_hal_i2c_handle_power);
     uint32_t ret = bq27220_get_design_capacity(&furi_hal_i2c_handle_power);
     furi_hal_i2c_release(&furi_hal_i2c_handle_power);
     return ret;
 }
 
+// NOX: true when the given IC is fitted. Callers below must not open the power I2C bus
+// for an absent IC - see furi_hal_power_init() for why PA9/PA10 must stay off I2C.
+static bool furi_hal_power_ic_present(FuriHalPowerIC ic) {
+    if(ic == FuriHalPowerICCharger) return furi_hal_power.charger_ok;
+    if(ic == FuriHalPowerICFuelGauge) return furi_hal_power.gauge_ok;
+    furi_crash();
+}
+
 float furi_hal_power_get_battery_voltage(FuriHalPowerIC ic) {
+    if(!furi_hal_power_ic_present(ic)) {
+        // NOX: ADC battery sense disabled (see get_pct); report a nominal cell voltage.
+        return (ic == FuriHalPowerICFuelGauge) ? 4.0f : 0.0f;
+    }
+
     float ret = 0.0f;
 
     furi_hal_i2c_acquire(&furi_hal_i2c_handle_power);
     if(ic == FuriHalPowerICCharger) {
         ret = (float)bq25896_get_vbat_voltage(&furi_hal_i2c_handle_power) / 1000.0f;
-    } else if(ic == FuriHalPowerICFuelGauge) {
-        if(furi_hal_power.gauge_ok) {
-            ret = (float)bq27220_get_voltage(&furi_hal_i2c_handle_power) / 1000.0f;
-        } else {
-            furi_hal_i2c_release(&furi_hal_i2c_handle_power);
-            return 4.0f; // NOX: ADC battery sense disabled (see get_pct)
-        }
     } else {
-        furi_crash();
+        ret = (float)bq27220_get_voltage(&furi_hal_i2c_handle_power) / 1000.0f;
     }
     furi_hal_i2c_release(&furi_hal_i2c_handle_power);
 
@@ -503,6 +515,7 @@ float furi_hal_power_get_battery_voltage(FuriHalPowerIC ic) {
 }
 
 float furi_hal_power_get_battery_current(FuriHalPowerIC ic) {
+    if(!furi_hal_power_ic_present(ic)) return 0.0f;
     float ret = 0.0f;
 
     furi_hal_i2c_acquire(&furi_hal_i2c_handle_power);
@@ -532,6 +545,7 @@ static float furi_hal_power_get_battery_temperature_internal(FuriHalPowerIC ic) 
 }
 
 float furi_hal_power_get_battery_temperature(FuriHalPowerIC ic) {
+    if(!furi_hal_power_ic_present(ic)) return 0.0f;
     furi_hal_i2c_acquire(&furi_hal_i2c_handle_power);
     float ret = furi_hal_power_get_battery_temperature_internal(ic);
     furi_hal_i2c_release(&furi_hal_i2c_handle_power);
@@ -678,6 +692,17 @@ void furi_hal_power_debug_get(PropertyValueCallback out, void* context) {
 
     Bq27220BatteryStatus battery_status;
     Bq27220OperationStatus operation_status;
+
+    // NOX: this dump reads both ICs unconditionally. Without them, report the format only
+    // and stay off the power I2C bus (PA9 = nRF24 CSN, PA10 = iButton).
+    if(!furi_hal_power.gauge_ok || !furi_hal_power.charger_ok) {
+        property_value_out(&property_context, NULL, 2, "format", "major", "1");
+        property_context.last = true;
+        property_value_out(&property_context, NULL, 2, "format", "minor", "0");
+        furi_string_free(key);
+        furi_string_free(value);
+        return;
+    }
 
     furi_hal_i2c_acquire(&furi_hal_i2c_handle_power);
 

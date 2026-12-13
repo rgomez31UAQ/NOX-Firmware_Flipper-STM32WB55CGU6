@@ -94,6 +94,11 @@ void furi_hal_spi_config_init(void) {
     furi_hal_spi_bus_handle_init(&furi_hal_spi_bus_handle_nfc);
     furi_hal_spi_bus_handle_init(&furi_hal_spi_bus_handle_sd_fast);
     furi_hal_spi_bus_handle_init(&furi_hal_spi_bus_handle_sd_slow);
+    // NOX: the nRF24 is permanently wired to SPI1 with CSN on PA9, but stock only drives this
+    // CS while an app has the external handle open. Left floating from reset, CSN can sit low
+    // and the nRF24 drives MISO against every other device - the SD card most visibly (read
+    // errors -> 1 s timeouts -> re-init, a ~1 minute mount at boot). Deselect it from here on.
+    furi_hal_spi_bus_handle_init(&furi_hal_spi_bus_handle_external);
 
     FURI_LOG_I(TAG, "Init OK");
 }
@@ -206,8 +211,12 @@ inline static void furi_hal_spi_bus_external_handle_event_callback(
         furi_hal_gpio_write(handle->cs, true);
         furi_hal_gpio_init(handle->cs, GpioModeOutputPushPull, GpioPullUp, GpioSpeedVeryHigh);
     } else if(event == FuriHalSpiBusHandleEventDeinit) {
+        // NOX: this CS is the nRF24 CSN (PA9), a device that stays wired to the shared SPI1
+        // bus. Stock parks CS in Analog here, which floats CSN: the nRF24 can then see itself
+        // selected and drive MISO over the SD card, CC1101 and NFC. Keep it driven high
+        // (deselected) instead, so an nRF24/JS-SPI app exiting cannot break the bus.
         furi_hal_gpio_write(handle->cs, true);
-        furi_hal_gpio_init(handle->cs, GpioModeAnalog, GpioPullNo, GpioSpeedLow);
+        furi_hal_gpio_init(handle->cs, GpioModeOutputPushPull, GpioPullUp, GpioSpeedLow);
     } else if(event == FuriHalSpiBusHandleEventActivate) {
         LL_SPI_Init(handle->bus->spi, (LL_SPI_InitTypeDef*)preset);
         LL_SPI_SetRxFIFOThreshold(handle->bus->spi, LL_SPI_RX_FIFO_TH_QUARTER);
@@ -449,7 +458,12 @@ const FuriHalSpiBusHandle furi_hal_spi_bus_handle_display = {
 static void furi_hal_spi_bus_handle_sd_fast_event_callback(
     const FuriHalSpiBusHandle* handle,
     FuriHalSpiBusHandleEvent event) {
-    furi_hal_spi_bus_d_handle_event_callback(handle, event, &furi_hal_spi_preset_1edge_low_16m);
+    // NOX: stock uses ..._16m here, which is DIV2 of the 64 MHz APB2 clock = 32 MHz - above the
+    // 25 MHz SPI-mode limit of default-speed SD cards, and fine on Flipper only because its SD
+    // sits on a short PCB trace. On this board SD shares hand-wired SPI1 with four other loads,
+    // so run it at 8 MHz like CC1101/NFC on the same wires. Block I/O is dominated by per-command
+    // overhead, so the slower clock costs little.
+    furi_hal_spi_bus_d_handle_event_callback(handle, event, &furi_hal_spi_preset_1edge_low_8m);
 }
 
 const FuriHalSpiBusHandle furi_hal_spi_bus_handle_sd_fast = {
